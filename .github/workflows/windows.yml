@@ -1,0 +1,40 @@
+name: Windows checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test a clean clone
+        run: npm test
+      - name: Verify the official installer and test the production archive
+        if: matrix.node == 22
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'T3-Code-0.1.13-x64.exe'
+          gh release download v0.1.13 --repo pingdotgg/t3code --pattern 'T3-Code-0.1.13-x64.exe' --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'Official installer download failed.' }
+          if ((Get-FileHash -LiteralPath $installer).Hash -ne '244F6992AADE889B9FAE763D8BC41D194992D8F89F70D9A3FDBBFAB15BA68594') { throw 'Unexpected installer digest.' }
+          $out = Join-Path $env:RUNNER_TEMP 'official-archive'
+          7z x -y "-o$out" $installer 'resources\server.asar'
+          if ($LASTEXITCODE -gt 1) { throw 'Archive extraction failed.' }
+          $env:T3_TEST_VANILLA_ASAR = Join-Path $out 'resources/server.asar'
+          if ((Get-FileHash -LiteralPath $env:T3_TEST_VANILLA_ASAR).Hash -ne '1A6F9C5A4E467F0870A15C3991D3CA587C900BEFD646F75A9F1BCFAB308C0543') { throw 'Unexpected upstream archive digest.' }
+          npm test
