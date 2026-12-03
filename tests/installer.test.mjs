@@ -68,6 +68,20 @@ test("unknown or updated targets and missing or corrupt backups are preserved", 
   assert.equal(bytes(target).toString(), "app updated");
 });
 
+test("directory links and hard-linked targets are refused before any write", async (t) => {
+  const { target, profile, dir } = await fixture(t);
+  const alias = path.join(workspace(t), "alias");
+  fs.symlinkSync(dir, alias, process.platform === "win32" ? "junction" : "dir");
+  const throughLink = path.join(alias, "server.asar");
+  assert.throws(() => change(throughLink, "install", profile), /ordinary directory/);
+  const copy = path.join(dir, "second-name");
+  fs.linkSync(target, copy);
+  assert.throws(() => change(target, "install", profile), /unlinked file/);
+  assert.equal(hash(copy), profile.original);
+  assert.equal(fs.existsSync(target + ".composer-metrics-bar.v0.1.13.bak"), false);
+  assert.equal(fs.existsSync(target + ".composer-metrics-bar.lock"), false);
+});
+
 test("a busy target, an occupied lock or an unexpected generated archive cannot replace the original", async (t) => {
   const { target, profile, dir } = await fixture(t);
   fs.mkdirSync(target + ".composer-metrics-bar.lock");
@@ -76,9 +90,10 @@ test("a busy target, an occupied lock or an unexpected generated archive cannot 
   const wrong = { ...profile, patched: "F".repeat(64) };
   assert.throws(() => change(target, "install", wrong), /Unexpected patched/);
   assert.equal(inspect(target, profile).hasBackup, false);
+  const installedPath = fs.realpathSync.native(target);
   const rename = fs.renameSync;
   const spy = t.mock.method(fs, "renameSync", (from, to) => {
-    if (to === target) throw Object.assign(new Error("simulated busy target"), { code: "EBUSY" });
+    if (to === installedPath) throw Object.assign(new Error("simulated busy target"), { code: "EBUSY" });
     return rename(from, to);
   });
   assert.throws(() => change(target, "install", profile), /busy target/);

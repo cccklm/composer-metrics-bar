@@ -26,8 +26,12 @@ function fileHash(file) {
 
 function requirePlainFile(file) {
   const stat = fs.lstatSync(file);
-  if (!stat.isFile() || stat.nlink !== 1 || path.relative(file, fs.realpathSync.native(file)) !== "") {
-    throw new Error(`Expected an ordinary file outside linked directories: ${file}`);
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Expected an ordinary, unlinked file: ${file}`);
+  // Windows short names can resolve to different text even for ordinary directories.
+  // Inspect the components themselves before expanding any aliases.
+  const root = path.parse(file).root;
+  for (let dir = path.dirname(file); dir !== root; dir = path.dirname(dir)) {
+    if (!fs.lstatSync(dir).isDirectory()) throw new Error(`Expected an ordinary directory: ${dir}`);
   }
 }
 
@@ -37,11 +41,13 @@ function assertHash(file, expected) {
 }
 
 function pathsFor(file) {
-  const target = path.resolve(file);
-  if (target.startsWith("\\\\") || path.basename(target).toLowerCase() !== "server.asar") {
+  const selected = path.resolve(file);
+  if (selected.startsWith("\\\\") || path.basename(selected).toLowerCase() !== "server.asar") {
     throw new Error("Select a local T3 Code resources/server.asar file.");
   }
-  requirePlainFile(target);
+  requirePlainFile(selected);
+  const target = fs.realpathSync.native(selected);
+  if (target.startsWith("\\\\")) throw new Error("Select an archive on a local drive.");
   return { target, backup: target + ".composer-metrics-bar.v0.1.13.bak", lock: target + ".composer-metrics-bar.lock" };
 }
 
