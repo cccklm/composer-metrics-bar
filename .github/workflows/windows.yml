@@ -33,7 +33,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Official installer download failed.' }
           if ((Get-FileHash -LiteralPath $installer).Hash -ne '244F6992AADE889B9FAE763D8BC41D194992D8F89F70D9A3FDBBFAB15BA68594') { throw 'Unexpected installer digest.' }
           $out = Join-Path $env:RUNNER_TEMP 'official-archive'
-          7z x -y "-o$out" $installer 'resources\server.asar'
+          7z x -t7z -y "-o$out" $installer 'resources\server.asar'
           if ($LASTEXITCODE -gt 1) { throw 'Archive extraction failed.' }
           $env:T3_TEST_VANILLA_ASAR = Join-Path $out 'resources/server.asar'
           if ((Get-FileHash -LiteralPath $env:T3_TEST_VANILLA_ASAR).Hash -ne '1A6F9C5A4E467F0870A15C3991D3CA587C900BEFD646F75A9F1BCFAB308C0543') { throw 'Unexpected upstream archive digest.' }
