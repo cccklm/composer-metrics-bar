@@ -26,7 +26,7 @@ async function main() {
   const info = inspect(target);
   console.log(`Archive: ${info.target}\nBackup:  ${info.backup}\nState:   ${info.state}`);
   if (command === "check") return;
-  if ((command === "install") === (info.state === "installed")) return console.log("Already in the requested state.");
+  if (info.state === (command === "install" ? "installed" : "original")) return console.log("Already in the requested state.");
   if (!values.yes) {
     if (!stdin.isTTY || !stdout.isTTY) throw new Error("Confirmation required. Run interactively or pass --yes.");
     const prompt = createInterface({ input: stdin, output: stdout });

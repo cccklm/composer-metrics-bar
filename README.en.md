@@ -2,22 +2,24 @@
 
 [中文](README.md)
 
-See the main agent’s last-turn output rate, input cache hit rate and current context usage in the T3 Code composer. Supports the **official Windows x64 desktop build v0.1.13**. This unofficial community patch is independent of T3 Tools, Inc. and has no affiliation with the company.
+See the main agent’s last-turn generation rate, first-token time, input cache hit rate and context usage in the T3 Code composer. Supports the **official Windows x64 desktop build v0.1.13**. This unofficial community patch is independent of T3 Tools, Inc. and has no affiliation with the company.
 
-`Last turn 29.3 tok/s · Cache 94.6% · 15%`
+`Generation 42.0 tok/s · First token 5.2 s · Cache 94.6% · 15%`
 
 | Metric | Meaning |
 | --- | --- |
-| Last turn | Output tokens from the main agent’s last completed turn divided by the full elapsed time, including reasoning and tool waits. A turn may contain several model calls. Hover for the output count and elapsed time. |
-| Cache | Cached input tokens as a share of reported input. Prefers the turn aggregate and falls back to the latest usage reported within that turn when the aggregate lacks a cache reading. Hover for exact counts. |
-| Context | The share of the current context window in use. Hover for the reported capacity. |
+| Generation rate | Median output rate across measurable calls in the last turn. Starts at the first meaningful output or observable reasoning. Without stream evidence, sufficiently large calls can show a conservative lower bound (`≥`) based on the full request duration. |
+| Full-turn rate | Fallback when call timing is unavailable. Output tokens reported by the main agent divided by the full turn duration, including reasoning and tool waits. |
+| First token | Mean time to first output across timed calls in the last turn. With native Codex logs, a turn-level reading may be available and is labeled accordingly. |
+| Cache | Cached input tokens as a share of reported input. Prefers the turn aggregate and falls back to the latest usage reported within that turn when the aggregate lacks a cache reading. |
+| Context | The share of the current context window in use. |
 
-The available metrics depend on provider data. Regression tests cover Codex and Antigravity usage formats. Missing readings are hidden and an explicit zero is displayed. When you switch models or providers, the bar checks which turn belongs to the selection.
+Magpie is optional. The patch reads per-call usage and timing from T3-managed Antigravity sessions and the turn-level first-token time from local Codex session logs. If the local Magpie usage log contains a matching response ID, it can supply request timing. The patch reads the latest 8 MiB of that log. Measurements are local and require no model routing or account changes. When timing is missing or cannot be matched, the other readings remain available. Set `COMPOSER_METRICS_MAGPIE=off` before launching T3 to use only native readings.
 
 ## Install
 
-1. Install [Node.js 22.12 or later](https://nodejs.org/) and the [official T3 Code v0.1.13 Windows x64 build](https://github.com/pingdotgg/t3code/releases/tag/v0.1.13). The patch checks the stock archive. Other versions, ARM64 builds and archives modified by other patches are unsupported.
-2. Download the [v0.1.0 source ZIP](https://github.com/cccklm/composer-metrics-bar/releases/tag/v0.1.0). Extract it and open PowerShell in the folder containing `cli.mjs`.
+1. Install [Node.js 22.12 or later](https://nodejs.org/) and the [official T3 Code v0.1.13 Windows x64 build](https://github.com/pingdotgg/t3code/releases/tag/v0.1.13). The patch checks the stock archive and supports upgrades from the previous Composer Metrics Bar build. Other versions, ARM64 builds and archives modified by other patches are unsupported.
+2. Open PowerShell in the source directory containing `cli.mjs`.
 3. Install dependencies and check compatibility.
 
 ```powershell
@@ -25,7 +27,7 @@ npm.cmd ci --ignore-scripts --no-audit --no-fund
 node cli.mjs check
 ```
 
-4. Once you see `State: original`, save your work and quit T3 Code completely. Run the command below, check the archive and backup paths, then enter `y` to confirm.
+4. Once you see `State: original` or `State: previous`, save your work and quit T3 Code completely. Run the command below, check the archive and backup paths, then enter `y` to confirm.
 
 ```powershell
 node cli.mjs install

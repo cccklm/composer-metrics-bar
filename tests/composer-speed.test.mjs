@@ -3,17 +3,25 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import test, { describe } from "node:test";
+import { inspect } from "node:util";
 import vm from "node:vm";
 
 import {
   applyComposerSpeedBundlePatch,
   areEquivalentModels,
+  createComposerTelemetryComponent,
   describeCompletedRate,
   describeComposerTelemetry,
+  describeComposerTurnTarget,
   EXPECTED_THREAD_ROUTE_VIEW_SHA256,
   formatComposerSpeedDisplay,
   formatComposerTelemetryDisplay,
+  formatTtftDuration,
+  isSameOriginHost,
   normalizeModelIdentifier,
+  parseComposerTurnMetricsResponse,
+  resolveComposerMetricsHost,
+  selectVisibleTelemetrySegments,
 } from "../ui/composer-speed.mjs";
 
 function utc(ms) {
@@ -1579,6 +1587,996 @@ describe("composer telemetry", () => {
   });
 });
 
+describe("per-request metrics, same-origin guards, and narrow-container folding", () => {
+  test("describeComposerTurnTarget decouples turn identity from complete token usage while keeping ownership/model/scope guards", () => {
+    const valid = makeCompletedTurnProjection({ outputTokens: 340 });
+    const target = describeComposerTurnTarget(valid);
+    assert.equal(target?.threadId, "thread-1");
+    assert.equal(target?.providerTurnId, "turn-1");
+    assert.equal(target?.completed?.speed?.rate, 68);
+
+    // Missing / partial / unavailable / zero-output usage still qualifies for TTFT lookup,
+    // while rate & cache helpers continue rejecting incomplete usage.
+    const missingUsage = makeCompletedTurnProjection();
+    delete missingUsage.providerTurns[0].turnTokenUsage;
+    const partialUsage = makeCompletedTurnProjection({ usageStatus: "partial" });
+    const unavailableUsage = makeCompletedTurnProjection({ usageStatus: "unavailable" });
+    const zeroOutputUsage = makeCompletedTurnProjection({ outputTokens: 0 });
+    const unscopedPartial = makeCompletedTurnProjection({ usageStatus: "partial", usageScope: null });
+
+    for (const candidate of [missingUsage, partialUsage, unavailableUsage, zeroOutputUsage, unscopedPartial]) {
+      const candidateTarget = describeComposerTurnTarget(candidate);
+      assert.equal(candidateTarget?.threadId, "thread-1");
+      assert.equal(candidateTarget?.providerTurnId, "turn-1");
+      assert.equal(candidateTarget?.completed?.speed, null);
+      assert.equal(describeCompletedRate(candidate), null);
+      assert.deepEqual(describeComposerTelemetry(candidate, contextWindow), {
+        speed: null,
+        cache: null,
+        context: { percent: 27, tone: "normal", usedTokens: 54_200, maxTokens: 200_000 },
+      });
+    }
+
+    // Explicitly non-main-agent, localCommand, cancelled/interrupted/failed, subagent, or model/instance mismatch still rejected
+    assert.equal(describeComposerTurnTarget(makeCompletedTurnProjection({ usageScope: "subagent" })), null);
+    assert.equal(describeComposerTurnTarget(makeCompletedTurnProjection({ localCommand: true })), null);
+    assert.equal(describeComposerTurnTarget(makeCompletedTurnProjection({ runStatus: "cancelled", turnStatus: "cancelled" })), null);
+    assert.equal(describeComposerTurnTarget(makeCompletedTurnProjection({ runStatus: "interrupted", turnStatus: "interrupted" })), null);
+    assert.equal(describeComposerTurnTarget(makeCompletedTurnProjection({ runStatus: "failed", turnStatus: "failed" })), null);
+    assert.equal(describeComposerTurnTarget(makeCompletedTurnProjection({ turnModel: "rerouted" })), null);
+    assert.equal(
+      describeComposerTurnTarget(valid, { instanceId: "codex", model: "gpt-5.4-mini" }),
+      null,
+    );
+    assert.equal(
+      describeComposerTurnTarget(valid, { instanceId: "antigravity", model: "gemini-3-pro" }),
+      null,
+    );
+    const subagentThread = makeCompletedTurnProjection();
+    subagentThread.thread.lineage.relationshipToParent = "subagent";
+    assert.equal(describeComposerTurnTarget(subagentThread), null);
+  });
+
+  test("isSameOriginHost allows only matching primary same-origin hosts and blocks linked environments", () => {
+    assert.equal(
+      isSameOriginHost({
+        environmentId: "env-local",
+        threadEnvironmentId: "env-local",
+        primaryEnvironmentId: "env-local",
+        httpBaseUrl: "http://127.0.0.1:3773",
+        targetTag: "PrimaryConnectionTarget",
+        pageOrigin: "http://127.0.0.1:3773",
+      }),
+      true,
+    );
+
+    // Different origin / port / linked host -> false
+    for (const bad of [
+      { httpBaseUrl: "http://127.0.0.1:3888" },
+      { httpBaseUrl: "https://remote.ts.net" },
+      { httpBaseUrl: "http://localhost:3773" },
+      { threadEnvironmentId: "env-remote", primaryEnvironmentId: "env-local" },
+      { environmentId: "env-remote", primaryEnvironmentId: "env-local", httpBaseUrl: "http://127.0.0.1:3773" },
+      { environmentId: "env-other", threadEnvironmentId: "env-local" },
+      { targetTag: "BearerConnectionTarget" },
+      { targetTag: "RelayConnectionTarget" },
+      { targetTag: "SshConnectionTarget" },
+      { httpBaseUrl: null, targetTag: null, primaryEnvironmentId: null },
+      { pageOrigin: "file://" },
+      { pageOrigin: null },
+    ]) {
+      assert.equal(
+        isSameOriginHost({
+          environmentId: "env-local",
+          threadEnvironmentId: "env-local",
+          primaryEnvironmentId: "env-local",
+          httpBaseUrl: "http://127.0.0.1:3773",
+          targetTag: "PrimaryConnectionTarget",
+          pageOrigin: "http://127.0.0.1:3773",
+          ...bad,
+        }),
+        false,
+      );
+    }
+  });
+
+  test("resolveComposerMetricsHost preserves browser cookie mode and restricts t3code://app to verified primary loopback bridge", () => {
+    const validBridge = {
+      getLocalEnvironmentBootstraps: () => [
+        { id: "wsl:Ubuntu", httpBaseUrl: "http://127.0.0.1:4999/" },
+        { id: "primary", httpBaseUrl: "http://127.0.0.1:3773/", bootstrapToken: "ready" },
+      ],
+      getLocalEnvironmentBearerToken: async () => "token",
+    };
+
+    assert.deepEqual(
+      resolveComposerMetricsHost({
+        environmentId: "env-local",
+        threadEnvironmentId: "env-local",
+        primaryEnvironmentId: "env-local",
+        httpBaseUrl: "http://127.0.0.1:3773",
+        targetTag: "PrimaryConnectionTarget",
+        pageOrigin: "http://127.0.0.1:3773",
+        desktopBridge: null,
+      }),
+      {
+        mode: "same-origin-cookie",
+        origin: "http://127.0.0.1:3773",
+        key: "same-origin:http://127.0.0.1:3773",
+      },
+    );
+
+    for (const [hostUrl, bridgeUrl, expectedOrigin] of [
+      ["http://127.0.0.1:3773", "http://127.0.0.1:3773/", "http://127.0.0.1:3773"],
+      ["http://localhost:3773", "http://localhost:3773/", "http://localhost:3773"],
+      ["http://[::1]:3773", "http://[::1]:3773/", "http://[::1]:3773"],
+    ]) {
+      assert.deepEqual(
+        resolveComposerMetricsHost({
+          environmentId: "env-local",
+          threadEnvironmentId: "env-local",
+          primaryEnvironmentId: "env-local",
+          httpBaseUrl: hostUrl,
+          presentationHttpBaseUrl: hostUrl,
+          targetTag: "PrimaryConnectionTarget",
+          presentationTargetTag: "PrimaryConnectionTarget",
+          pageOrigin: "t3code://app",
+          desktopBridge: {
+            getLocalEnvironmentBootstraps: () => [{ id: "primary", httpBaseUrl: bridgeUrl, bootstrapToken: "ready" }],
+            getLocalEnvironmentBearerToken: async () => "token",
+          },
+        }),
+        {
+          mode: "desktop-primary-bearer",
+          origin: expectedOrigin,
+          key: `desktop-bearer:${expectedOrigin}`,
+        },
+      );
+    }
+
+    for (const bad of [
+      { pageOrigin: "t3code-dev://app" },
+      { pageOrigin: "t3code://other" },
+      { pageOrigin: "file://" },
+      { pageOrigin: null },
+      { primaryEnvironmentId: null },
+      { environmentId: "env-remote", primaryEnvironmentId: "env-local" },
+      { threadEnvironmentId: "env-remote", environmentId: "env-local" },
+      { targetTag: "BearerConnectionTarget" },
+      { presentationTargetTag: "BearerConnectionTarget" },
+      { httpBaseUrl: "http://127.0.0.1:3888" },
+      { presentationHttpBaseUrl: "http://127.0.0.1:3888" },
+      { httpBaseUrl: "https://127.0.0.1:3773" },
+      { httpBaseUrl: "http://192.168.1.10:3773" },
+      { httpBaseUrl: "http://user:pass@127.0.0.1:3773" },
+      { desktopBridge: null },
+      { desktopBridge: { getLocalEnvironmentBootstraps: () => [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/", bootstrapToken: "ready" }] } },
+      { desktopBridge: { getLocalEnvironmentBootstraps: () => { throw new Error("ipc"); }, getLocalEnvironmentBearerToken: async () => "t" } },
+      { desktopBridge: { getLocalEnvironmentBootstraps: () => [{ id: "wsl:Ubuntu", httpBaseUrl: "http://127.0.0.1:3773/" }], getLocalEnvironmentBearerToken: async () => "t" } },
+      { desktopBridge: { getLocalEnvironmentBootstraps: () => [{ id: "primary", httpBaseUrl: null, bootstrapToken: "ready" }], getLocalEnvironmentBearerToken: async () => "t" } },
+    ]) {
+      assert.equal(
+        resolveComposerMetricsHost({
+          environmentId: "env-local",
+          threadEnvironmentId: "env-local",
+          primaryEnvironmentId: "env-local",
+          httpBaseUrl: "http://127.0.0.1:3773",
+          presentationHttpBaseUrl: "http://127.0.0.1:3773",
+          targetTag: "PrimaryConnectionTarget",
+          presentationTargetTag: "PrimaryConnectionTarget",
+          pageOrigin: "t3code://app",
+          desktopBridge: validBridge,
+          ...bad,
+        }),
+        null,
+      );
+    }
+  });
+
+  test("parseComposerTurnMetricsResponse strictly validates providerTurnId and payload schema", () => {
+    const valid = parseComposerTurnMetricsResponse(
+      {
+        providerTurnId: "turn-1",
+        source: "magpie",
+        speed: { rate: 84.2, sampleCount: 3, lowerBound: false },
+        ttft: { ms: 410, sampleCount: 3, scope: "request" },
+      },
+      "turn-1",
+    );
+    assert.deepEqual(valid, {
+      providerTurnId: "turn-1",
+      source: "magpie",
+      speed: { rate: 84.2, sampleCount: 3, lowerBound: false },
+      ttft: { ms: 410, sampleCount: 3, scope: "request" },
+    });
+
+    // Mismatched providerTurnId -> rejected
+    assert.equal(
+      parseComposerTurnMetricsResponse(
+        { providerTurnId: "turn-other", source: "magpie", speed: null, ttft: null },
+        "turn-1",
+      ),
+      null,
+    );
+    assert.equal(parseComposerTurnMetricsResponse(null, "turn-1"), null);
+    assert.equal(
+      parseComposerTurnMetricsResponse({ providerTurnId: "turn-1", source: "unknown", speed: null, ttft: null }, "turn-1"),
+      null,
+    );
+
+    // Invalid sub-objects downgrade safely to null while keeping valid siblings
+    const partialInvalid = parseComposerTurnMetricsResponse(
+      {
+        providerTurnId: "turn-1",
+        source: "codex",
+        speed: { rate: -5, sampleCount: 1, lowerBound: false },
+        ttft: { ms: 1200, sampleCount: 1, scope: "turn" },
+      },
+      "turn-1",
+    );
+    assert.deepEqual(partialInvalid, {
+      providerTurnId: "turn-1",
+      source: "codex",
+      speed: null,
+      ttft: { ms: 1200, sampleCount: 1, scope: "turn" },
+    });
+  });
+
+  test("formats per-request generation, optional >= bound, request/turn TTFT, and fallback full-turn labels", () => {
+    const fallbackSpeed = { rate: 56.3, outputTokens: 1_234, durationMs: 21_900 };
+    const cache = { percent: 83, cachedInputTokens: 124_500, inputTokens: 150_000 };
+    const context = { percent: 27, tone: "normal", usedTokens: 54_200, maxTokens: 200_000 };
+
+    // 1. Reliable per-request speed + request TTFT (with lowerBound: true)
+    const magpieZh = formatComposerTelemetryDisplay(
+      {
+        speed: fallbackSpeed,
+        cache,
+        context,
+        turnMetrics: {
+          providerTurnId: "turn-1",
+          source: "magpie",
+          speed: { rate: 92.6, sampleCount: 2, lowerBound: true },
+          ttft: { ms: 420, sampleCount: 2, scope: "request" },
+        },
+      },
+      "zh-CN",
+    );
+    assert.equal(magpieZh.speed.label, "生成");
+    assert.equal(magpieZh.speed.value, "≥92.6");
+    assert.equal(magpieZh.speed.unit, "tok/s");
+    assert.match(magpieZh.speed.title, /Magpie.*2 次请求中位数.*保守下限/);
+    assert.equal(magpieZh.ttft.label, "首字");
+    assert.equal(magpieZh.ttft.value, "420ms");
+    assert.match(magpieZh.ttft.title, /本轮有计时请求均值/);
+
+    const magpieEnLower = formatComposerTelemetryDisplay(
+      {
+        speed: fallbackSpeed,
+        cache,
+        context,
+        turnMetrics: {
+          providerTurnId: "turn-1",
+          source: "magpie",
+          speed: { rate: 92.6, sampleCount: 2, lowerBound: true },
+          ttft: { ms: 420, sampleCount: 2, scope: "request" },
+        },
+      },
+      "en-US",
+    );
+    assert.equal(magpieEnLower.speed.value, "≥92.6");
+    assert.match(magpieEnLower.speed.title, /Magpie.*median of 2 requests.*conservative lower bound/);
+
+    const magpieEn = formatComposerTelemetryDisplay(
+      {
+        speed: fallbackSpeed,
+        cache,
+        context,
+        turnMetrics: {
+          providerTurnId: "turn-1",
+          source: "magpie",
+          speed: { rate: 92.6, sampleCount: 2, lowerBound: false },
+          ttft: { ms: 1240, sampleCount: 2, scope: "request" },
+        },
+      },
+      "en-US",
+    );
+    assert.equal(magpieEn.speed.label, "Gen");
+    assert.equal(magpieEn.speed.value, "92.6");
+    assert.equal(magpieEn.ttft.label, "TTFT");
+    assert.equal(magpieEn.ttft.value, "1.2s");
+    assert.match(magpieEn.ttft.title, /mean of 2 timed requests in this turn/);
+
+    const mixed = parseComposerTurnMetricsResponse({
+      providerTurnId: "turn-1",
+      source: "magpie",
+      speed: { rate: 99.96, sampleCount: 1, lowerBound: true },
+      ttft: { ms: 2500, sampleCount: 1, scope: "turn", source: "codex" },
+    }, "turn-1");
+    const mixedDisplay = formatComposerTelemetryDisplay({ turnMetrics: mixed }, "en-US");
+    assert.equal(mixedDisplay.speed.value, "≥99.9");
+    assert.match(mixedDisplay.speed.title, /Magpie/);
+    assert.match(mixedDisplay.ttft.title, /Codex/);
+    assert.equal(mixedDisplay.ttft.value, "2.5s");
+
+    // 2. Turn-level TTFT only (e.g. Codex without Magpie) + fallback full-turn speed
+    const codexZh = formatComposerTelemetryDisplay(
+      {
+        speed: fallbackSpeed,
+        cache,
+        context,
+        turnMetrics: {
+          providerTurnId: "turn-1",
+          source: "codex",
+          speed: null,
+          ttft: { ms: 1500, sampleCount: 1, scope: "turn" },
+        },
+      },
+      "zh-CN",
+    );
+    assert.equal(codexZh.speed.label, "整轮均速");
+    assert.equal(codexZh.speed.value, "56.3");
+    assert.equal(codexZh.ttft.label, "整轮首字");
+    assert.equal(codexZh.ttft.value, "1.5s");
+    assert.match(codexZh.ttft.title, /整轮口径/);
+
+    // 3. No backend evidence at all -> explicit fallback label
+    const fallbackZh = formatComposerTelemetryDisplay(
+      { speed: fallbackSpeed, cache, context, turnMetrics: null },
+      "zh-CN",
+    );
+    assert.equal(fallbackZh.speed.label, "整轮均速");
+    assert.equal(fallbackZh.ttft, null);
+    assert.equal(fallbackZh.cache.label, "缓存");
+    assert.equal(formatTtftDuration(999.6), "1.0s");
+    assert.equal(formatTtftDuration(0), null);
+  });
+
+  test("selectVisibleTelemetrySegments folds secondary readings progressively for narrow containers", () => {
+    const segments = [
+      { key: "speed", text: "生成 92.6 tok/s", measureKey: "s" },
+      { key: "ttft", text: "首字 420ms", measureKey: "t" },
+      { key: "cache", text: "缓存 83.0%", measureKey: "c" },
+      { key: "context", text: "27%", measureKey: "x" },
+    ];
+    const widths = new Map([
+      ["s", 104],
+      ["t", 68],
+      ["c", 68],
+      ["x", 44],
+    ]);
+    const keysOf = (width) =>
+      selectVisibleTelemetrySegments(segments, width, widths).map((seg) => seg.key);
+
+    assert.deepEqual(keysOf(null), ["speed", "ttft", "cache", "context"]);
+    assert.deepEqual(keysOf(350), ["speed", "ttft", "cache", "context"]);
+    assert.deepEqual(keysOf(260), ["speed", "cache", "context"]);
+    assert.deepEqual(keysOf(170), ["speed", "context"]);
+    assert.deepEqual(keysOf(130), ["cache", "context"]);
+    assert.deepEqual(keysOf(60), ["context"]);
+    assert.deepEqual(keysOf(30), []);
+    assert.deepEqual(keysOf(0), []);
+  });
+
+  function createComponentHarness({
+    fetchImpl,
+    pageOrigin = "http://127.0.0.1:3773",
+    desktopBridge = null,
+    parentWidth = 500,
+    controlsWidth = 140,
+    useFakeTimers = false,
+  } = {}) {
+    const jsx = (type, props, key) => ({ type, props, key });
+    const prevWindow = globalThis.window;
+    const prevFetch = globalThis.fetch;
+    const prevGetComputedStyle = globalThis.getComputedStyle;
+    const prevSetTimeout = globalThis.setTimeout;
+    const prevClearTimeout = globalThis.clearTimeout;
+    const realSetTimeout = prevSetTimeout;
+    globalThis.window = {
+      location: { origin: pageOrigin },
+      ...(desktopBridge ? { desktopBridge } : {}),
+    };
+    globalThis.fetch = fetchImpl;
+    globalThis.getComputedStyle = (el) => el._style ?? {
+      display: "flex",
+      paddingInlineStart: "0",
+      paddingInlineEnd: "0",
+      columnGap: "2",
+    };
+
+    let nextTimerId = 1;
+    const timers = new Map();
+    const scheduledDelays = [];
+    const clearedTimerIds = [];
+    if (useFakeTimers) {
+      globalThis.setTimeout = (fn, delay = 0) => {
+        const id = nextTimerId++;
+        timers.set(id, { id, delay, fn });
+        scheduledDelays.push(delay);
+        return id;
+      };
+      globalThis.clearTimeout = (id) => {
+        if (timers.delete(id)) clearedTimerIds.push(id);
+      };
+    }
+
+    let resizeCb = null;
+    const observeResizeFn = (_targets, cb) => {
+      resizeCb = cb;
+      return () => {
+        if (resizeCb === cb) resizeCb = null;
+      };
+    };
+
+    const hooks = [];
+    let hookIndex = 0;
+    const pendingEffects = [];
+    const pendingLayouts = [];
+    let activeComponent = null;
+    let latestProps = null;
+    let latestOutput = null;
+
+    const reactApi = {
+      memo: (fn) => fn,
+      useRef: (init) => {
+        const i = hookIndex++;
+        if (!(i in hooks)) hooks[i] = { current: init };
+        return hooks[i];
+      },
+      useState: (init) => {
+        const i = hookIndex++;
+        if (!(i in hooks)) hooks[i] = typeof init === "function" ? init() : init;
+        const setState = (updater) => {
+          const next = typeof updater === "function" ? updater(hooks[i]) : updater;
+          if (!Object.is(next, hooks[i])) {
+            hooks[i] = next;
+            render(latestProps);
+          }
+        };
+        return [hooks[i], setState];
+      },
+      useEffect: (fn, deps) => {
+        const i = hookIndex++;
+        const prev = hooks[i];
+        const changed = !prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps?.[idx]));
+        hooks[i] = { deps, cleanup: prev?.cleanup };
+        if (changed) {
+          pendingEffects.push({ index: i, fn });
+        }
+      },
+      useLayoutEffect: (fn, deps) => {
+        const i = hookIndex++;
+        const prev = hooks[i];
+        const changed = !prev || !deps || deps.some((d, idx) => !Object.is(d, prev.deps?.[idx]));
+        hooks[i] = { deps, cleanup: prev?.cleanup };
+        if (changed) {
+          pendingLayouts.push({ index: i, fn });
+        }
+      },
+    };
+
+    const Component = createComposerTelemetryComponent({ jsx, jsxs: jsx }, reactApi, observeResizeFn);
+    activeComponent = Component;
+
+    const siblingEl = {
+      _style: { display: "flex" },
+      getBoundingClientRect: () => ({ width: controlsWidth }),
+    };
+    const fakeTelemetryEl = {
+      _style: { display: "inline-flex" },
+      children: [],
+      scrollWidth: 0,
+      clientWidth: 0,
+      parentElement: {
+        clientWidth: parentWidth,
+        _style: { display: "flex", paddingInlineStart: "0", paddingInlineEnd: "0", columnGap: "2" },
+        children: [],
+      },
+    };
+    fakeTelemetryEl.parentElement.children = [fakeTelemetryEl, siblingEl];
+
+    const syncTelemetryRef = (output) => {
+      for (const h of hooks) {
+        if (h && typeof h === "object" && "current" in h && h.current === null && output?.props?.ref === h) {
+          h.current = fakeTelemetryEl;
+        }
+      }
+      if (output?.props?.ref) {
+        output.props.ref.current = fakeTelemetryEl;
+      }
+      fakeTelemetryEl._style.display = output?.props?.style?.display ?? "inline-flex";
+    };
+
+    const flush = () => {
+      while (pendingLayouts.length > 0 || pendingEffects.length > 0) {
+        while (pendingLayouts.length > 0) {
+          const item = pendingLayouts.shift();
+          hooks[item.index]?.cleanup?.();
+          const cleanup = item.fn();
+          hooks[item.index].cleanup = typeof cleanup === "function" ? cleanup : undefined;
+        }
+        while (pendingEffects.length > 0) {
+          const item = pendingEffects.shift();
+          hooks[item.index]?.cleanup?.();
+          const cleanup = item.fn();
+          hooks[item.index].cleanup = typeof cleanup === "function" ? cleanup : undefined;
+        }
+      }
+    };
+
+    const render = (props) => {
+      latestProps = props;
+      hookIndex = 0;
+      latestOutput = activeComponent(props);
+      syncTelemetryRef(latestOutput);
+      flush();
+      return latestOutput;
+    };
+
+    const setContainerWidth = (nextParentWidth) => {
+      fakeTelemetryEl.parentElement.clientWidth = nextParentWidth;
+      resizeCb?.();
+      flush();
+      return latestOutput;
+    };
+
+    const flushMicrotasks = () => new Promise((resolve) => realSetTimeout(resolve, 0));
+
+    const runNextTimer = async () => {
+      const next = timers.values().next().value;
+      if (!next) return null;
+      timers.delete(next.id);
+      next.fn();
+      await flushMicrotasks();
+      return next.delay;
+    };
+
+    const unmount = () => {
+      for (const h of hooks) {
+        if (h && typeof h.cleanup === "function") h.cleanup();
+      }
+      globalThis.window = prevWindow;
+      globalThis.fetch = prevFetch;
+      globalThis.getComputedStyle = prevGetComputedStyle;
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
+    };
+
+    return {
+      render,
+      setContainerWidth,
+      unmount,
+      getOutput: () => latestOutput,
+      flushMicrotasks,
+      runNextTimer,
+      pendingTimerCount: () => timers.size,
+      scheduledDelays,
+      clearedTimerIds,
+    };
+  }
+
+  test("ComposerTelemetry component fetches same-origin metrics once per key, aborts stale runs, and adapts to width", async () => {
+    // 1. Key stability, abort on switch, strict providerTurnId guard, and narrow container folding
+    const calls = [];
+    const deferred = [];
+    const fetchMock = (url, init) => {
+      calls.push({ url, init });
+      return new Promise((resolve, reject) => {
+        deferred.push({ url, signal: init.signal, resolve, reject });
+        init.signal?.addEventListener("abort", () => {
+          reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+        });
+      });
+    };
+
+    const harness = createComponentHarness({ fetchImpl: fetchMock, parentWidth: 520, controlsWidth: 120 });
+    const proj1 = withCache(makeCompletedTurnProjection({ outputTokens: 1_234, startedAt: utc(0), completedAt: utc(21_900) }));
+    const baseProps = {
+      projection: proj1,
+      contextWindow,
+      isDraftHero: false,
+      isEmbedded: false,
+      locale: "zh-CN",
+      selection: { instanceId: "codex", model: "gpt-5.4" },
+      environmentId: "env-1",
+      sameOrigin: true,
+    };
+
+    const initial = harness.render(baseProps);
+    assert.equal(telemetryText(initial), "整轮均速 56.3 tok/s · 缓存 83.0% · 27%");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "/api/composer-metrics/turn?threadId=thread-1&providerTurnId=turn-1");
+    assert.equal(calls[0].init.credentials, "same-origin");
+
+    // Re-render with cloned projection / changed contextWindow / changed locale -> NO second fetch!
+    harness.render({
+      ...baseProps,
+      projection: structuredClone(proj1),
+      contextWindow: { ...contextWindow, usedPercentage: 31 },
+      locale: "en-US",
+    });
+    assert.equal(calls.length, 1);
+
+    // Switch to turn-2 before turn-1 resolves -> turn-1 request is aborted; late turn-1 resolve is ignored!
+    const proj2 = withCache(makeCompletedTurnProjection({ outputTokens: 500, startedAt: utc(0), completedAt: utc(10_000) }));
+    proj2.attempts[0].providerTurnId = "turn-2";
+    proj2.nodes[0].providerTurnId = "turn-2";
+    proj2.providerTurns[0].id = "turn-2";
+    harness.render({ ...baseProps, projection: proj2 });
+    assert.equal(calls.length, 2);
+    assert.equal(deferred[0].signal.aborted, true);
+
+    // Resolve turn-2 with mismatched providerTurnId -> ignored, keeps fallback
+    deferred[1].resolve({
+      ok: true,
+      json: async () => ({
+        providerTurnId: "wrong-turn",
+        source: "magpie",
+        speed: { rate: 120, sampleCount: 1, lowerBound: false },
+        ttft: { ms: 200, sampleCount: 1, scope: "request" },
+      }),
+    });
+    await harness.flushMicrotasks();
+    assert.equal(telemetryText(harness.getOutput()), "整轮均速 50.0 tok/s · 缓存 83.0% · 27%");
+
+    // Trigger valid turn-3 and resolve with matching providerTurnId
+    const proj3 = withCache(makeCompletedTurnProjection({ outputTokens: 600, startedAt: utc(0), completedAt: utc(10_000) }));
+    proj3.attempts[0].providerTurnId = "turn-3";
+    proj3.nodes[0].providerTurnId = "turn-3";
+    proj3.providerTurns[0].id = "turn-3";
+    harness.render({ ...baseProps, projection: proj3 });
+    assert.equal(calls.length, 3);
+    deferred[2].resolve({
+      ok: true,
+      json: async () => ({
+        providerTurnId: "turn-3",
+        source: "magpie",
+        speed: { rate: 88.5, sampleCount: 2, lowerBound: true },
+        ttft: { ms: 380, sampleCount: 2, scope: "request" },
+      }),
+    });
+    await harness.flushMicrotasks();
+    assert.equal(telemetryText(harness.getOutput()), "生成 ≥88.5 tok/s · 首字 380ms · 缓存 83.0% · 27%");
+
+    // Narrow container shrinks -> secondary readings fold while preserving model controls
+    harness.setContainerWidth(410); // availableWidth = 410 - 120 - 10 = 280 -> ttft folds
+    assert.deepEqual(segmentNames(harness.getOutput()), ["speed", "·", "cache", "·", "context"]);
+    harness.setContainerWidth(360); // availableWidth = 230 -> ttft & cache fold
+    assert.deepEqual(segmentNames(harness.getOutput()), ["speed", "·", "context"]);
+    harness.setContainerWidth(270); // availableWidth = 140 -> speed folds, cache & context fit
+    assert.deepEqual(segmentNames(harness.getOutput()), ["cache", "·", "context"]);
+    harness.setContainerWidth(190); // availableWidth = 60 -> context only
+    assert.deepEqual(segmentNames(harness.getOutput()), ["context"]);
+    harness.setContainerWidth(150); // availableWidth = 20 -> telemetry collapses cleanly
+    assert.equal(harness.getOutput().props["data-composer-telemetry-collapsed"], "true");
+    harness.setContainerWidth(560); // widen again -> restores all 4 segments!
+    assert.deepEqual(segmentNames(harness.getOutput()), ["speed", "·", "ttft", "·", "cache", "·", "context"]);
+
+    // Switch to non-same-origin (linked host) -> clears metrics and never fetches
+    harness.render({ ...baseProps, projection: proj3, sameOrigin: false });
+    assert.equal(calls.length, 3);
+    assert.equal(telemetryText(harness.getOutput()), "整轮均速 60.0 tok/s · 缓存 83.0% · 27%");
+
+    harness.unmount();
+
+    // 2. Unauthorized / HTTP 401 / network error fallback does not throw and keeps fallback rate
+    const errCalls = [];
+    const errHarness = createComponentHarness({
+      fetchImpl: async (url) => {
+        errCalls.push(url);
+        return { ok: false, status: 401, json: async () => ({}) };
+      },
+    });
+    errHarness.render(baseProps);
+    await errHarness.flushMicrotasks();
+    assert.equal(errCalls.length, 1);
+    assert.equal(telemetryText(errHarness.getOutput()), "整轮均速 56.3 tok/s · 缓存 83.0% · 27%");
+    errHarness.unmount();
+  });
+
+  test("ComposerTelemetry retries empty 200 responses with cap, supports standalone TTFT without complete usage, and cleans up on switch/unmount/terminal status", async () => {
+    // 1. Standalone TTFT when turnTokenUsage is missing + empty 200 once then populated on retry
+    const missingUsage = makeCompletedTurnProjection();
+    delete missingUsage.providerTurns[0].turnTokenUsage;
+    const baseProps = {
+      projection: missingUsage,
+      contextWindow: null,
+      isDraftHero: false,
+      isEmbedded: false,
+      locale: "zh-CN",
+      selection: { instanceId: "codex", model: "gpt-5.4" },
+      environmentId: "env-1",
+      sameOrigin: true,
+    };
+
+    let attempt = 0;
+    const retryCalls = [];
+    const retryHarness = createComponentHarness({
+      useFakeTimers: true,
+      fetchImpl: async (url) => {
+        retryCalls.push(url);
+        attempt += 1;
+        if (attempt === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ providerTurnId: "turn-1", source: null, speed: null, ttft: null }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            providerTurnId: "turn-1",
+            source: "codex",
+            speed: null,
+            ttft: { ms: 420, sampleCount: 1, scope: "turn" },
+          }),
+        };
+      },
+    });
+    assert.equal(retryHarness.render(baseProps), null);
+    await retryHarness.flushMicrotasks();
+    assert.equal(retryCalls.length, 1);
+    assert.equal(retryHarness.pendingTimerCount(), 1);
+    assert.deepEqual(retryHarness.scheduledDelays, [500]);
+    assert.equal(retryHarness.getOutput(), null);
+
+    await retryHarness.runNextTimer();
+    assert.equal(retryCalls.length, 2);
+    assert.equal(retryHarness.pendingTimerCount(), 0);
+    assert.equal(telemetryText(retryHarness.getOutput()), "整轮首字 420ms");
+    retryHarness.unmount();
+
+    // 2. Consecutive empty 200 responses cap at 2 retries (500ms, 1500ms => 3 total fetches)
+    const emptyCalls = [];
+    const partialUsage = makeCompletedTurnProjection({ usageStatus: "partial", outputTokens: 0 });
+    const cappedHarness = createComponentHarness({
+      useFakeTimers: true,
+      fetchImpl: async (url) => {
+        emptyCalls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ providerTurnId: "turn-1", source: null, speed: null, ttft: null }),
+        };
+      },
+    });
+    cappedHarness.render({ ...baseProps, projection: partialUsage });
+    await cappedHarness.flushMicrotasks();
+    assert.equal(emptyCalls.length, 1);
+    assert.equal(cappedHarness.pendingTimerCount(), 1);
+
+    assert.equal(await cappedHarness.runNextTimer(), 500);
+    assert.equal(emptyCalls.length, 2);
+    assert.equal(cappedHarness.pendingTimerCount(), 1);
+
+    assert.equal(await cappedHarness.runNextTimer(), 1500);
+    assert.equal(emptyCalls.length, 3);
+    assert.equal(cappedHarness.pendingTimerCount(), 0);
+    assert.deepEqual(cappedHarness.scheduledDelays, [500, 1500]);
+    assert.equal(cappedHarness.getOutput(), null);
+    cappedHarness.unmount();
+
+    // 3. Turn switch clears pending retry timer; unmount aborts in-flight retry and clears timers
+    const switchCalls = [];
+    const switchSignals = [];
+    let switchFetchResolve = null;
+    const switchHarness = createComponentHarness({
+      useFakeTimers: true,
+      fetchImpl: (url, init) => {
+        switchCalls.push(url);
+        switchSignals.push(init.signal);
+        if (switchCalls.length === 1) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ providerTurnId: "turn-1", source: null, speed: null, ttft: null }),
+          });
+        }
+        if (switchCalls.length === 2) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ providerTurnId: "turn-2", source: null, speed: null, ttft: null }),
+          });
+        }
+        return new Promise((resolve, reject) => {
+          switchFetchResolve = resolve;
+          init.signal?.addEventListener("abort", () => {
+            reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+          });
+        });
+      },
+    });
+    switchHarness.render(baseProps);
+    await switchHarness.flushMicrotasks();
+    assert.equal(switchCalls.length, 1);
+    assert.equal(switchHarness.pendingTimerCount(), 1);
+
+    // Switch to turn-2 while turn-1's 500ms timer is pending -> turn-1 timer cleared!
+    const turn2Proj = makeCompletedTurnProjection({ outputTokens: 0 });
+    turn2Proj.attempts[0].providerTurnId = "turn-2";
+    turn2Proj.nodes[0].providerTurnId = "turn-2";
+    turn2Proj.providerTurns[0].id = "turn-2";
+    switchHarness.render({ ...baseProps, projection: turn2Proj });
+    assert.equal(switchHarness.clearedTimerIds.length, 1);
+    await switchHarness.flushMicrotasks();
+    assert.equal(switchCalls.length, 2);
+    assert.match(switchCalls[1], /providerTurnId=turn-2/);
+    assert.equal(switchHarness.pendingTimerCount(), 1);
+
+    // Fire turn-2's retry -> starts in-flight 3rd fetch; unmount must abort it and leave 0 timers
+    await switchHarness.runNextTimer();
+    assert.equal(switchCalls.length, 3);
+    assert.equal(switchSignals[2].aborted, false);
+    switchHarness.unmount();
+    assert.equal(switchSignals[2].aborted, true);
+    assert.equal(switchHarness.pendingTimerCount(), 0);
+    switchFetchResolve?.({
+      ok: true,
+      status: 200,
+      json: async () => ({ providerTurnId: "turn-2", source: "codex", speed: null, ttft: { ms: 200, sampleCount: 1, scope: "turn" } }),
+    });
+
+    // 4. Terminal statuses (401/403/404) and mismatched payloads do NOT schedule retries
+    for (const response of [
+      { ok: false, status: 401, json: async () => ({ providerTurnId: "turn-1", source: null, speed: null, ttft: null }) },
+      { ok: false, status: 403, json: async () => ({ providerTurnId: "turn-1", source: null, speed: null, ttft: null }) },
+      { ok: false, status: 404, json: async () => ({ providerTurnId: "turn-1", source: null, speed: null, ttft: null }) },
+      { ok: true, status: 200, json: async () => ({ providerTurnId: "other-turn", source: null, speed: null, ttft: null }) },
+    ]) {
+      const terminalCalls = [];
+      const terminalHarness = createComponentHarness({
+        useFakeTimers: true,
+        fetchImpl: async (url) => {
+          terminalCalls.push(url);
+          return response;
+        },
+      });
+      terminalHarness.render(baseProps);
+      await terminalHarness.flushMicrotasks();
+      assert.equal(terminalCalls.length, 1);
+      assert.equal(terminalHarness.pendingTimerCount(), 0);
+      assert.deepEqual(terminalHarness.scheduledDelays, []);
+      terminalHarness.unmount();
+    }
+  });
+
+  test("ComposerTelemetry desktop-primary-bearer mode fetches trusted loopback origin on t3code://app, cancels stale async tokens, and blocks untrusted targets", async (t) => {
+    const bearerSecret = "desktop-secret-token-xyz";
+    const fetchCalls = [];
+    const tokenDeferred = [];
+    let primaryReady = true;
+    const bridge = {
+      getLocalEnvironmentBootstraps: () => [
+        { id: "wsl:Ubuntu", httpBaseUrl: "http://127.0.0.1:4999/" },
+        {
+          id: "primary",
+          httpBaseUrl: "http://127.0.0.1:3773/",
+          ...(primaryReady ? { bootstrapToken: "ready" } : {}),
+        },
+      ],
+      getLocalEnvironmentBearerToken: () =>
+        new Promise((resolve, reject) => {
+          tokenDeferred.push({ resolve, reject });
+        }),
+    };
+
+    const harness = createComponentHarness({
+      pageOrigin: "t3code://app",
+      desktopBridge: bridge,
+      parentWidth: 520,
+      controlsWidth: 120,
+      useFakeTimers: true,
+      fetchImpl: async (url, init) => {
+        fetchCalls.push({ url, init });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            providerTurnId: url.includes("turn-1") ? "turn-1" : "turn-2",
+            source: "magpie",
+            speed: { rate: 92.6, sampleCount: 2, lowerBound: false },
+            ttft: { ms: 420, sampleCount: 2, scope: "request" },
+          }),
+        };
+      },
+    });
+    t.after(() => harness.unmount());
+
+    const proj1 = withCache(makeCompletedTurnProjection({ outputTokens: 1_234, startedAt: utc(0), completedAt: utc(21_900) }));
+    const metricsHost = {
+      mode: "desktop-primary-bearer",
+      origin: "http://127.0.0.1:3773",
+      key: "desktop-bearer:http://127.0.0.1:3773",
+    };
+    const baseProps = {
+      projection: proj1,
+      contextWindow,
+      isDraftHero: false,
+      isEmbedded: false,
+      locale: "zh-CN",
+      selection: { instanceId: "codex", model: "gpt-5.4" },
+      environmentId: "env-local",
+      sameOrigin: false,
+      metricsHost,
+    };
+
+    // 1. Initial render awaits bridge token; fetch is not fired before token resolves
+    harness.render(baseProps);
+    assert.equal(tokenDeferred.length, 1);
+    assert.equal(fetchCalls.length, 0);
+    assert.equal(telemetryText(harness.getOutput()), "整轮均速 56.3 tok/s · 缓存 83.0% · 27%");
+
+    // 2. Switch to turn-2 BEFORE turn-1's async token resolves -> stale turn-1 token must NEVER dispatch fetch
+    const proj2 = withCache(makeCompletedTurnProjection({ outputTokens: 500, startedAt: utc(0), completedAt: utc(10_000) }));
+    proj2.attempts[0].providerTurnId = "turn-2";
+    proj2.nodes[0].providerTurnId = "turn-2";
+    proj2.providerTurns[0].id = "turn-2";
+    harness.render({ ...baseProps, projection: proj2 });
+    assert.equal(tokenDeferred.length, 2);
+
+    // Resolve turn-2 first, then resolve stale turn-1 token
+    tokenDeferred[1].resolve(bearerSecret);
+    await harness.flushMicrotasks();
+    tokenDeferred[0].resolve("stale-turn-1-token");
+    await harness.flushMicrotasks();
+
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, "http://127.0.0.1:3773/api/composer-metrics/turn?threadId=thread-1&providerTurnId=turn-2");
+    assert.equal(fetchCalls[0].init.credentials, "omit");
+    assert.equal(fetchCalls[0].init.redirect, "error");
+    assert.equal(new Headers(fetchCalls[0].init.headers).get("authorization"), `Bearer ${bearerSecret}`);
+    const rendered = harness.getOutput();
+    assert.equal(telemetryText(rendered), "生成 92.6 tok/s · 首字 420ms · 缓存 83.0% · 27%");
+    assert.equal(inspect(rendered, { depth: 12 }).includes(bearerSecret), false);
+
+    // 3. Even if a spoofed metricsHost origin doesn't match primary bootstrap, ComposerTelemetry blocks fetch
+    harness.render({
+      ...baseProps,
+      projection: proj1,
+      metricsHost: {
+        mode: "desktop-primary-bearer",
+        origin: "http://127.0.0.1:3888",
+        key: "desktop-bearer:http://127.0.0.1:3888",
+      },
+    });
+    await harness.flushMicrotasks();
+    assert.equal(tokenDeferred.length, 2);
+    assert.equal(fetchCalls.length, 1);
+
+    // 4. Empty token or token rejection degrades cleanly without throwing or fetching
+    harness.render(baseProps);
+    assert.equal(tokenDeferred.length, 3);
+    tokenDeferred[2].resolve("   ");
+    await harness.flushMicrotasks();
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(harness.pendingTimerCount(), 0);
+
+    harness.render({ ...baseProps, projection: proj2 });
+    assert.equal(tokenDeferred.length, 4);
+    tokenDeferred[3].reject(new Error("bridge failed"));
+    await harness.flushMicrotasks();
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(telemetryText(harness.getOutput()), "整轮均速 50.0 tok/s · 缓存 83.0% · 27%");
+
+    // The configured origin survives a backend stop. Recheck readiness after awaiting bearer.
+    harness.render(baseProps);
+    assert.equal(tokenDeferred.length, 5);
+    primaryReady = false;
+    tokenDeferred[4].resolve(bearerSecret);
+    await harness.flushMicrotasks();
+    assert.equal(fetchCalls.length, 1, "readiness loss at the same origin must block a cached bearer");
+
+    harness.render({ ...baseProps, projection: proj2 });
+    await harness.flushMicrotasks();
+    assert.equal(tokenDeferred.length, 5, "an unready primary must not be asked for a bearer");
+    assert.equal(fetchCalls.length, 1);
+  });
+});
+
 function bundleSection(source, start, end) {
   const first = source.indexOf(start);
   const last = source.indexOf(end, first + start.length);
@@ -1604,7 +2602,7 @@ function segmentNames(node) {
       assert.equal(child.props["aria-hidden"], true);
       return "·";
     }
-    return ["speed", "cache", "context"].find((name) => child.props["data-composer-" + name] === "true");
+    return ["speed", "ttft", "cache", "context"].find((name) => child.props["data-composer-" + name] === "true");
   });
 }
 
@@ -1698,54 +2696,110 @@ describe("applyComposerSpeedBundlePatch and injected runtime verification", () =
     const qvStart = "let Xv;t[725]===";
     const qvEnd = "let $v;t[731]!==";
     assert.equal(bundleSection(patchedSource, qvStart, qvEnd), bundleSection(original, qvStart, qvEnd));
-    assert.match(patchedSource, /function lK\(e\)\{let t=\(0,Q\.c\)\(841\)/);
+    assert.match(patchedSource, /function lK\(e\)\{let t=\(0,Q\.c\)\(843\)/);
     assert.match(patchedSource, /TB=\(0,Z\.memo\)\(function\(e\)\{let t=\(0,Q\.c\)\(1234\)/);
     const helperCode = bundleSection(patchedSource, "const __t3ComposerTelemetryRuntime=", "function lK(e)");
     const viewCode = bundleSection(patchedSource, "let __csLoc=", "let Hv;t[670]");
     const footerCode = bundleSection(patchedSource, "let fp;t[1181]", "let pp;return t[1224]");
     const jsx = (type, props, key) => ({ type, props, key });
     let locale = "en";
+    const fetchCalls = [];
+    const fetchQueue = [];
+    const vmReact = {
+      memo: (fn) => fn,
+      useRef: (init) => ({ current: init }),
+      useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+      useEffect: (fn) => { fn(); },
+      useLayoutEffect: () => {},
+    };
     const runtime = vm.runInNewContext([
       helperCode,
-      memoHarness("runView", viewCode, ["q", "vl", "h", "fs", "Pt", "ps", "Ys", "Qs", "Zs", "Ks", "Te"], "Vv"),
+      memoHarness("runView", viewCode, ["q", "vl", "h", "fs", "Pt", "ps", "Ys", "Qs", "Zs", "Ks", "Te", "i", "K", "ce", "ss", "Zr"], "Vv"),
       memoHarness("runFooter", footerCode, [], "fp"),
       "({ runView, runFooter, render: __t3ComposerTelemetryRuntime.renderComposerTelemetry });",
     ].join("\n"), {
-      es: () => locale, $: { jsx, jsxs: jsx }, TB: "ChatComposer", YF: "PrimaryActions", aC: "VoiceSetup",
+      es: () => locale, $: { jsx, jsxs: jsx }, Z: vmReact, yx: () => () => {},
+      TB: "ChatComposer", YF: "PrimaryActions", aC: "VoiceSetup",
       rK: [], aK: [], Sr: (...classes) => classes.filter(Boolean).join(" "), ty: () => "", Pf: () => false,
+      window: { location: { origin: "http://127.0.0.1:3773" } },
+      URL, URLSearchParams, AbortController,
+      fetch: (url, init) => {
+        fetchCalls.push({ url, init });
+        return new Promise((resolve) => fetchQueue.push({ url, resolve }));
+      },
     });
 
     const codex = withCache(makeCompletedTurnProjection({ outputTokens: 1_234, startedAt: utc(0), completedAt: utc(21_900) }));
+    codex.thread.environmentId = "env-local";
     const agy = withCache(makeCompletedTurnProjection({ providerInstanceId: "antigravity",
       model: "antigravity-default", turnModel: "gemini-3-pro", runStatus: "waiting", outputTokens: 500 }), 500, 0);
+    agy.thread.environmentId = "env-local";
     const rerouted = withCache(makeCompletedTurnProjection({ model: "model-alpha", turnModel: "model-beta" }));
     const ds = [
       { instanceId: "codex", driver: "codex", models: [{ slug: "gpt-5.4" }] },
       { instanceId: "antigravity", driver: "antigravity", models: [{ slug: "gemini-3-pro", aliases: ["antigravity-default"] }] },
     ];
-    const viewMemo = emptyMemo(841);
+    const localPres = {
+      environmentId: "env-local",
+      entry: { target: { _tag: "PrimaryConnectionTarget", httpBaseUrl: "http://127.0.0.1:3773" } },
+    };
+    const remotePres = {
+      environmentId: "env-remote",
+      entry: { target: { _tag: "BearerConnectionTarget" } },
+    };
+    const ceMap = new Map([["env-local", localPres], ["env-remote", remotePres]]);
+    const ssFn = (envId) => (
+      envId === "env-local"
+        ? { httpBaseUrl: "http://127.0.0.1:3773", target: localPres.entry.target }
+        : { httpBaseUrl: "https://remote.example.test", target: remotePres.entry.target }
+    );
+    const viewMemo = emptyMemo(843);
     const view = {
       q: codex, vl: contextWindow, Cd: true, y: true, je: {}, yg: {}, kr: {}, Zh: [],
       Ys: "codex", Qs: "gpt-5.4", Zs: ds[0], Ks: "codex", Zr: codex.thread, ds,
+      i: "env-local", K: localPres, ce: ceMap, ss: ssFn,
     };
-    const telemetry = (composer) => composer.props.__t3ComposerTelemetry;
+    const rawTelemetry = (composer) => composer.props.__t3ComposerTelemetry;
+    const telemetry = (composer) => {
+      const node = rawTelemetry(composer);
+      if (!node) return null;
+      return typeof node.type === "function" ? node.type(node.props) : node;
+    };
     const codexComposer = runtime.runView(viewMemo, view);
+    const enNode = rawTelemetry(codexComposer);
     const en = telemetry(codexComposer);
     assert.equal(codexComposer.type, "ChatComposer");
     assert.strictEqual(runtime.runView(viewMemo, view), codexComposer);
     assert.strictEqual(runtime.runView(viewMemo, { ...view, vl: { ...contextWindow } }), codexComposer);
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, "/api/composer-metrics/turn?threadId=thread-1&providerTurnId=turn-1");
+    assert.equal(fetchCalls[0].init.credentials, "same-origin");
+
     assert.equal(en.props["data-composer-telemetry"], "true");
     for (const attribute of ["role", "aria-live", "tabIndex", "data-resting-block"]) assert.equal(en.props[attribute], undefined);
     assert.equal(en.props.style.whiteSpace, "nowrap");
     assert.deepEqual(segmentNames(en), ["speed", "·", "cache", "·", "context"]);
-    assert.equal(telemetryText(en), "Last turn 56.3 tok/s · Cache 83.0% · 27%");
-    assert.equal(en.props.children[0].props.children[0].props.children, "Last turn");
+    assert.equal(telemetryText(en), "Turn avg 56.3 tok/s · Cache 83.0% · 27%");
+    assert.equal(en.props.children[0].props.children[0].props.children, "Turn avg");
     assert.equal(en.props.children[0].props.children[1].props.children, "56.3");
     assert.equal(en.props.children[0].props.children[2].props.children, "tok/s");
     assert.equal(en.props.children[2].props.children[0].props.children, "Cache");
     assert.equal(en.props.children[2].props.children[1].props.children, "83.0%");
-    assert.match(en.props.children[0].props.title, /Main-agent last turn.*1,234 output tokens.*21\.9s full-turn duration.*reasoning & tool wait/);
+    assert.match(en.props.children[0].props.title, /Main-agent last turn full-turn avg.*1,234 output tokens.*21\.9s full-turn duration.*reasoning & tool wait/);
     assert.match(en.props.children[2].props.title, /150,000 input tokens reported in the main agent's last turn, 124,500 hit cache/);
+
+    // Linked remote environment must NOT call same-origin fetch
+    const remoteCodex = structuredClone(codex);
+    remoteCodex.thread.environmentId = "env-remote";
+    const remoteComposer = runtime.runView(viewMemo, {
+      ...view,
+      q: remoteCodex,
+      Zr: remoteCodex.thread,
+      i: "env-remote",
+    });
+    const fetchCountBeforeRemote = fetchCalls.length;
+    assert.equal(telemetryText(telemetry(remoteComposer)), "Turn avg 56.3 tok/s · Cache 83.0% · 27%");
+    assert.equal(fetchCalls.length, fetchCountBeforeRemote);
 
     const byContext = (node) => node.props.children.at(-1).props.children[0];
     const ring = byContext(en);
@@ -1774,16 +2828,16 @@ describe("applyComposerSpeedBundlePatch and injected runtime verification", () =
     const agyView = { ...view, q: agy, vl: null, Ys: "antigravity", Qs: "antigravity-default", Zs: ds[1], Ks: "antigravity", Zr: agy.thread };
     const agyComposer = runtime.runView(viewMemo, agyView);
     assert.deepEqual(segmentNames(telemetry(agyComposer)), ["speed", "·", "cache"]);
-    assert.equal(telemetryText(telemetry(agyComposer)), "Last turn 100.0 tok/s · Cache 0.0%");
+    assert.equal(telemetryText(telemetry(agyComposer)), "Turn avg 100.0 tok/s · Cache 0.0%");
     assert.equal(telemetry(agyComposer).props.children[0].props.children[1].props.children, "100.0");
     assert.equal(telemetry(agyComposer).props.children[2].props.children[1].props.children, "0.0%");
     locale = "zh";
     const translated = runtime.runView(viewMemo, agyView);
     assert.notStrictEqual(translated, agyComposer);
-    assert.equal(telemetryText(telemetry(translated)), "上轮 100.0 tok/s · 缓存 0.0%");
-    assert.equal(telemetry(translated).props.children[0].props.children[0].props.children, "上轮");
+    assert.equal(telemetryText(telemetry(translated)), "整轮均速 100.0 tok/s · 缓存 0.0%");
+    assert.equal(telemetry(translated).props.children[0].props.children[0].props.children, "整轮均速");
     assert.equal(telemetry(translated).props.children[2].props.children[0].props.children, "缓存");
-    assert.match(telemetry(translated).props.children[0].props.title, /主代理上轮.*精确输出 500 个 token.*整轮时长 5\.0s.*推理和工具等待/);
+    assert.match(telemetry(translated).props.children[0].props.title, /主代理上轮整轮均速.*精确输出 500 个 token.*整轮时长 5\.0s.*推理和工具等待/);
     assert.match(telemetry(translated).props.children[2].props.title, /主代理上轮上报的输入中，500 个 token 有 0 个命中缓存/);
 
     // Verify exact target zh/en bottom-bar strings and missing-item rendering via injected renderer
@@ -1793,13 +2847,13 @@ describe("applyComposerSpeedBundlePatch and injected runtime verification", () =
       118_250,
     );
     const zhPrecise = runtime.render({ jsx, jsxs: jsx }, preciseProj, null, false, false, "zh-CN");
-    assert.equal(telemetryText(zhPrecise), "上轮 29.3 tok/s · 缓存 94.6%");
+    assert.equal(telemetryText(zhPrecise), "整轮均速 29.3 tok/s · 缓存 94.6%");
     assert.equal(
       zhPrecise.props.children[2].props.title,
       "主代理上轮上报的输入中，125,000 个 token 有 118,250 个命中缓存（命中率 94.6%；同一轮可包含多次调用）",
     );
     const enPrecise = runtime.render({ jsx, jsxs: jsx }, preciseProj, null, false, false, "en-US");
-    assert.equal(telemetryText(enPrecise), "Last turn 29.3 tok/s · Cache 94.6%");
+    assert.equal(telemetryText(enPrecise), "Turn avg 29.3 tok/s · Cache 94.6%");
     assert.equal(
       enPrecise.props.children[2].props.title,
       "Of the 125,000 input tokens reported in the main agent's last turn, 118,250 hit cache (94.6% hit rate; a turn may include multiple calls)",
@@ -1821,7 +2875,7 @@ describe("applyComposerSpeedBundlePatch and injected runtime verification", () =
     const zeroDur = withCache(makeCompletedTurnProjection({ outputTokens: 1_172, startedAt: utc(1000), completedAt: utc(1000) }), 125_000, 118_250);
     assert.equal(runtime.render({ jsx, jsxs: jsx }, zeroDur, null, false, false, "zh-CN"), null);
     assert.equal(telemetryText(runtime.render({ jsx, jsxs: jsx }, zeroDur, contextWindow, false, false, "zh-CN")), "27%");
-    // Reset locale back to "en" for remaining assertions if needed
+    // Reset locale back to "zh" for remaining assertions
     locale = "zh";
     assert.equal(telemetry(runtime.runView(viewMemo, { ...agyView, Su: true })), null);
     assert.equal(telemetry(runtime.runView(viewMemo, { ...agyView, h: true })), null);
@@ -1831,11 +2885,21 @@ describe("applyComposerSpeedBundlePatch and injected runtime verification", () =
     const teamView = { ...view, q: team, vl: null, Qs: "team-a/gpt-5.4", Zr: team.thread };
     const teamTelemetry = telemetry(runtime.runView(viewMemo, teamView));
     assert.deepEqual(segmentNames(teamTelemetry), ["speed"]);
-    assert.equal(telemetryText(teamTelemetry), "上轮 68.0 tok/s");
+    assert.equal(telemetryText(teamTelemetry), "整轮均速 68.0 tok/s");
     const teamSwitch = { ...teamView, fs: true, Pt: { instanceId: "codex", model: "team-b/gpt-5.4" } };
     assert.equal(telemetry(runtime.runView(viewMemo, teamSwitch)), null);
     const invalidUsage = makeCompletedTurnProjection({ usageStatus: "partial" });
+    invalidUsage.thread.environmentId = "env-local";
+    const fetchCountBeforePartial = fetchCalls.length;
     assert.equal(telemetry(runtime.runView(viewMemo, { ...view, q: invalidUsage, vl: null })), null);
+    assert.equal(fetchCalls.length, fetchCountBeforePartial + 1);
+    const remoteInvalid = structuredClone(invalidUsage);
+    remoteInvalid.thread.environmentId = "env-remote";
+    assert.equal(
+      rawTelemetry(runtime.runView(viewMemo, { ...view, q: remoteInvalid, vl: null, Zr: remoteInvalid.thread, i: "env-remote" })),
+      null,
+    );
+    assert.equal(fetchCalls.length, fetchCountBeforePartial + 1);
 
     const footerMemo = emptyMemo(1234);
     const footer = {
@@ -1843,21 +2907,474 @@ describe("applyComposerSpeedBundlePatch and injected runtime verification", () =
       Ia: false, zc: { state: { phase: "idle" }, setup: {} }, xu: jsx("ModelPicker", {}),
     };
     const controls = (node) => node.props.children[1].props.children[0];
-    const initial = runtime.runFooter(footerMemo, footer);
-    assert.equal(controls(initial).props["data-chat-composer-footer-controls"], "true");
-    assert.strictEqual(controls(initial).props.children[0], en);
-    assert.strictEqual(controls(initial).props.children[1], footer.xu);
-    assert.strictEqual(runtime.runFooter(footerMemo, footer), initial);
+    const initialFooter = runtime.runFooter(footerMemo, footer);
+    assert.equal(controls(initialFooter).props["data-chat-composer-footer-controls"], "true");
+    assert.strictEqual(controls(initialFooter).props.children[0], enNode);
+    assert.strictEqual(controls(initialFooter).props.children[1], footer.xu);
+    assert.strictEqual(runtime.runFooter(footerMemo, footer), initialFooter);
     for (const [guard, value] of [["Hc", true], ["tu", true], ["Ca", true], ["pu", 1], ["au", true]]) {
       const hiddenState = { ...footer, [guard]: value };
       const hidden = runtime.runFooter(footerMemo, hiddenState);
       assert.equal(controls(hidden).props.children[0], null, guard);
       assert.strictEqual(controls(hidden).props.children[1], footer.xu);
       assert.strictEqual(runtime.runFooter(footerMemo, hiddenState), hidden);
-      assert.strictEqual(controls(runtime.runFooter(footerMemo, footer)).props.children[0], en);
+      assert.strictEqual(controls(runtime.runFooter(footerMemo, footer)).props.children[0], enNode);
     }
     const updated = runtime.runFooter(footerMemo, { ...footer, e: translated.props });
-    assert.strictEqual(controls(updated).props.children[0], telemetry(translated));
+    assert.strictEqual(controls(updated).props.children[0], rawTelemetry(translated));
     assert.equal(controls(runtime.runFooter(footerMemo, { ...footer, e: {} })).props.children[0], null);
+  });
+
+  test("resolves desktop primary bridge on t3code://app in real bundle VM, blocks mismatches/unknown schemes, and cancels stale async tokens", async (t) => {
+    if (!Object.hasOwn(process.env, "T3_TEST_VANILLA_ASAR")) {
+      t.skip("Optional: set T3_TEST_VANILLA_ASAR to a vanilla T3 server.asar archive to run real bundle/VM verification");
+      return;
+    }
+    const asarPath = process.env.T3_TEST_VANILLA_ASAR;
+    const { CHAT_ENTRY, entryBytes, readArchive } = await import("../scripts/archive.mjs");
+    const original = entryBytes(readArchive(asarPath), CHAT_ENTRY).toString("utf8");
+    const { patchedSource } = applyComposerSpeedBundlePatch(original);
+
+    const helperCode = bundleSection(patchedSource, "const __t3ComposerTelemetryRuntime=", "function lK(e)");
+    const viewCode = bundleSection(patchedSource, "let __csLoc=", "let Hv;t[670]");
+    const footerCode = bundleSection(patchedSource, "let fp;t[1181]", "let pp;return t[1224]");
+    const jsx = (type, props, key) => ({ type, props, key });
+
+    function createVmSession({
+      pageOrigin = "t3code://app",
+      bootstraps = [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/", bootstrapToken: "ready" }],
+      onGetToken,
+      fetchImpl,
+    }) {
+      const hooks = [];
+      let hookIndex = 0;
+      const pendingEffects = [];
+      const pendingLayouts = [];
+      let currentViewProps = null;
+      let currentTelemetryNode = null;
+      let currentTelemetryOutput = null;
+
+      const vmReact = {
+        memo: (fn) => fn,
+        useRef: (init) => {
+          const idx = hookIndex++;
+          if (!(idx in hooks)) hooks[idx] = { current: init };
+          return hooks[idx];
+        },
+        useState: (init) => {
+          const idx = hookIndex++;
+          if (!(idx in hooks)) hooks[idx] = typeof init === "function" ? init() : init;
+          const setState = (updater) => {
+            const next = typeof updater === "function" ? updater(hooks[idx]) : updater;
+            if (!Object.is(next, hooks[idx])) {
+              hooks[idx] = next;
+              renderTelemetry(currentTelemetryNode);
+            }
+          };
+          return [hooks[idx], setState];
+        },
+        useEffect: (fn, deps) => {
+          const idx = hookIndex++;
+          const prev = hooks[idx];
+          const changed = !prev || !deps || deps.some((d, n) => !Object.is(d, prev.deps?.[n]));
+          hooks[idx] = { deps, cleanup: prev?.cleanup };
+          if (changed) pendingEffects.push({ idx, fn });
+        },
+        useLayoutEffect: (fn, deps) => {
+          const idx = hookIndex++;
+          const prev = hooks[idx];
+          const changed = !prev || !deps || deps.some((d, n) => !Object.is(d, prev.deps?.[n]));
+          hooks[idx] = { deps, cleanup: prev?.cleanup };
+          if (changed) pendingLayouts.push({ idx, fn });
+        },
+      };
+
+      const flush = () => {
+        while (pendingLayouts.length > 0 || pendingEffects.length > 0) {
+          while (pendingLayouts.length > 0) {
+            const item = pendingLayouts.shift();
+            hooks[item.idx]?.cleanup?.();
+            const cleanup = item.fn();
+            hooks[item.idx].cleanup = typeof cleanup === "function" ? cleanup : undefined;
+          }
+          while (pendingEffects.length > 0) {
+            const item = pendingEffects.shift();
+            hooks[item.idx]?.cleanup?.();
+            const cleanup = item.fn();
+            hooks[item.idx].cleanup = typeof cleanup === "function" ? cleanup : undefined;
+          }
+        }
+      };
+
+      const renderTelemetry = (node) => {
+        currentTelemetryNode = node;
+        if (!node) {
+          currentTelemetryOutput = null;
+          return null;
+        }
+        if (typeof node.type !== "function") {
+          currentTelemetryOutput = node;
+          return node;
+        }
+        hookIndex = 0;
+        currentTelemetryOutput = node.type(node.props);
+        flush();
+        return currentTelemetryOutput;
+      };
+
+      const windowObj = {
+        location: { origin: pageOrigin },
+        desktopBridge: bootstraps === null
+          ? undefined
+          : {
+              getLocalEnvironmentBootstraps: () => bootstraps,
+              getLocalEnvironmentBearerToken: onGetToken,
+            },
+      };
+
+      const runtime = vm.runInNewContext([
+        helperCode,
+        memoHarness("runView", viewCode, ["q", "vl", "h", "fs", "Pt", "ps", "Ys", "Qs", "Zs", "Ks", "Te", "i", "K", "ce", "ss", "Zr"], "Vv"),
+        memoHarness("runFooter", footerCode, [], "fp"),
+        "({ runView, runFooter });",
+      ].join("\n"), {
+        es: () => "zh-CN",
+        $: { jsx, jsxs: jsx },
+        Z: vmReact,
+        yx: () => () => {},
+        TB: "ChatComposer",
+        YF: "PrimaryActions",
+        aC: "VoiceSetup",
+        rK: [],
+        aK: [],
+        Sr: (...classes) => classes.filter(Boolean).join(" "),
+        ty: () => "",
+        Pf: () => false,
+        window: windowObj,
+        URL,
+        URLSearchParams,
+        Headers,
+        AbortController,
+        fetch: fetchImpl,
+      });
+
+      const viewMemo = emptyMemo(843);
+      const footerMemo = emptyMemo(1234);
+      const renderView = (view) => {
+        currentViewProps = view;
+        const composer = runtime.runView(viewMemo, currentViewProps);
+        const node = composer.props.__t3ComposerTelemetry ?? null;
+        renderTelemetry(node);
+        const footer = runtime.runFooter(footerMemo, {
+          e: composer.props, Yt: [], Se: {}, Hc: false, tu: false, Ca: false, pu: 0, au: false,
+          Ia: false, zc: { state: { phase: "idle" }, setup: {} }, xu: jsx("ModelPicker", {}),
+        });
+        return { composer, telemetry: currentTelemetryOutput, footer };
+      };
+      const unmount = () => {
+        for (const h of hooks) h?.cleanup?.();
+      };
+      return { renderView, getTelemetry: () => currentTelemetryOutput, unmount, windowObj };
+    }
+
+    const flushMicrotasks = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const ds = [{ instanceId: "codex", driver: "codex", models: [{ slug: "gpt-5.4" }] }];
+    const localPres = {
+      environmentId: "env-local",
+      entry: { target: { _tag: "PrimaryConnectionTarget", httpBaseUrl: "http://127.0.0.1:3773/" } },
+    };
+    const remotePres = {
+      environmentId: "env-remote",
+      entry: { target: { _tag: "BearerConnectionTarget" } },
+    };
+    const makeView = ({
+      envId = "env-local",
+      primaryPres = localPres,
+      prepMap = new Map([
+        ["env-local", { httpBaseUrl: "http://127.0.0.1:3773/", target: localPres.entry.target }],
+        ["env-remote", { httpBaseUrl: "https://remote.example.test/", target: remotePres.entry.target }],
+      ]),
+      presMap = new Map([["env-local", localPres], ["env-remote", remotePres]]),
+      projection,
+    }) => ({
+      q: projection,
+      vl: contextWindow,
+      Cd: true,
+      y: true,
+      je: {},
+      yg: {},
+      kr: {},
+      Zh: [],
+      Ys: "codex",
+      Qs: "gpt-5.4",
+      Zs: ds[0],
+      Ks: "codex",
+      Zr: projection.thread,
+      ds,
+      i: envId,
+      K: primaryPres,
+      ce: presMap,
+      ss: (id) => prepMap.get(id) ?? null,
+    });
+
+    // 1. Positive path on t3code://app: primary env + PrimaryConnectionTarget + loopback HTTP matching primary bootstrap
+    const bearerSecret = "vm-primary-bearer-secret";
+    const okCalls = [];
+    const okTokenCalls = [];
+    const proj1 = withCache(makeCompletedTurnProjection({ outputTokens: 1_234, startedAt: utc(0), completedAt: utc(21_900) }));
+    proj1.thread.environmentId = "env-local";
+
+    const okSession = createVmSession({
+      pageOrigin: "t3code://app",
+      bootstraps: [
+        { id: "wsl:Ubuntu", httpBaseUrl: "http://127.0.0.1:4999/" },
+        { id: "primary", httpBaseUrl: "http://127.0.0.1:3773/", bootstrapToken: "ready" },
+      ],
+      onGetToken: async () => {
+        okTokenCalls.push("called");
+        return bearerSecret;
+      },
+      fetchImpl: async (url, init) => {
+        okCalls.push({ url, init });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            providerTurnId: "turn-1",
+            source: "magpie",
+            speed: { rate: 104.5, sampleCount: 2, lowerBound: true },
+            ttft: { ms: 310, sampleCount: 2, scope: "request" },
+          }),
+        };
+      },
+    });
+    const firstRender = okSession.renderView(makeView({ projection: proj1 }));
+    assert.equal(telemetryText(firstRender.telemetry), "整轮均速 56.3 tok/s · 缓存 83.0% · 27%");
+    await flushMicrotasks();
+    assert.equal(okTokenCalls.length, 1);
+    assert.equal(okCalls.length, 1);
+    assert.equal(okCalls[0].url, "http://127.0.0.1:3773/api/composer-metrics/turn?threadId=thread-1&providerTurnId=turn-1");
+    assert.equal(okCalls[0].init.credentials, "omit");
+    assert.equal(okCalls[0].init.redirect, "error");
+    assert.equal(new Headers(okCalls[0].init.headers).get("authorization"), `Bearer ${bearerSecret}`);
+    assert.equal(telemetryText(okSession.getTelemetry()), "生成 ≥104.5 tok/s · 首字 310ms · 缓存 83.0% · 27%");
+    assert.equal(JSON.stringify(okSession.getTelemetry()).includes(bearerSecret), false);
+    okSession.unmount();
+
+    // 2. Partial usage (no fallback speed) still fetches on t3code://app and shows Magpie reading
+    const partialCalls = [];
+    const partialProj = makeCompletedTurnProjection({ usageStatus: "partial", outputTokens: 0 });
+    partialProj.thread.environmentId = "env-local";
+    const partialSession = createVmSession({
+      pageOrigin: "t3code://app",
+      bootstraps: [{ id: "primary", httpBaseUrl: "http://[::1]:3773/", bootstrapToken: "ready" }],
+      onGetToken: async () => bearerSecret,
+      fetchImpl: async (url, init) => {
+        partialCalls.push({ url, init });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            providerTurnId: "turn-1",
+            source: "magpie",
+            speed: { rate: 77.2, sampleCount: 1, lowerBound: false },
+            ttft: { ms: 290, sampleCount: 1, scope: "request" },
+          }),
+        };
+      },
+    });
+    const ipv6Pres = {
+      environmentId: "env-local",
+      entry: { target: { _tag: "PrimaryConnectionTarget", httpBaseUrl: "http://[::1]:3773" } },
+    };
+    partialSession.renderView({
+      ...makeView({
+        projection: partialProj,
+        primaryPres: ipv6Pres,
+        prepMap: new Map([["env-local", { httpBaseUrl: "http://[::1]:3773", target: ipv6Pres.entry.target }]]),
+        presMap: new Map([["env-local", ipv6Pres]]),
+      }),
+      vl: null,
+    });
+    await flushMicrotasks();
+    assert.equal(partialCalls.length, 1);
+    assert.equal(partialCalls[0].url, "http://[::1]:3773/api/composer-metrics/turn?threadId=thread-1&providerTurnId=turn-1");
+    assert.equal(telemetryText(partialSession.getTelemetry()), "生成 77.2 tok/s · 首字 290ms");
+    partialSession.unmount();
+
+    // 3. Negative matrix: remote env, non-primary env, target mismatch, port/host/scheme mismatch, missing primary bootstrap, unknown pageOrigin
+    const negativeCases = [
+      {
+        name: "linked remote environment",
+        pageOrigin: "t3code://app",
+        bootstraps: [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/", bootstrapToken: "ready" }],
+        viewArgs: { envId: "env-remote", projection: (() => { const p = structuredClone(proj1); p.thread.environmentId = "env-remote"; return p; })() },
+      },
+      {
+        name: "active env != primaryEnvironmentId even with loopback url",
+        pageOrigin: "t3code://app",
+        bootstraps: [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/", bootstrapToken: "ready" }],
+        viewArgs: {
+          envId: "env-secondary",
+          primaryPres: localPres,
+          prepMap: new Map([["env-secondary", { httpBaseUrl: "http://127.0.0.1:3773/", target: localPres.entry.target }]]),
+          presMap: new Map([["env-secondary", { environmentId: "env-secondary", entry: localPres.entry }]]),
+          projection: (() => { const p = structuredClone(proj1); p.thread.environmentId = "env-secondary"; return p; })(),
+        },
+      },
+      {
+        name: "target is not PrimaryConnectionTarget",
+        pageOrigin: "t3code://app",
+        bootstraps: [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/", bootstrapToken: "ready" }],
+        viewArgs: {
+          prepMap: new Map([["env-local", { httpBaseUrl: "http://127.0.0.1:3773/", target: { _tag: "BearerConnectionTarget" } }]]),
+          presMap: new Map([["env-local", { environmentId: "env-local", entry: { target: { _tag: "BearerConnectionTarget" } } }]]),
+          projection: proj1,
+        },
+      },
+      {
+        name: "port mismatch with bridge primary bootstrap",
+        pageOrigin: "t3code://app",
+        bootstraps: [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3888/", bootstrapToken: "ready" }],
+        viewArgs: { projection: proj1 },
+      },
+      {
+        name: "hostname mismatch (127.0.0.1 vs localhost)",
+        pageOrigin: "t3code://app",
+        bootstraps: [{ id: "primary", httpBaseUrl: "http://localhost:3773/", bootstrapToken: "ready" }],
+        viewArgs: { projection: proj1 },
+      },
+      {
+        name: "non-loopback httpBaseUrl",
+        pageOrigin: "t3code://app",
+        bootstraps: [{ id: "primary", httpBaseUrl: "http://192.168.1.20:3773/", bootstrapToken: "ready" }],
+        viewArgs: {
+          prepMap: new Map([["env-local", { httpBaseUrl: "http://192.168.1.20:3773/", target: { _tag: "PrimaryConnectionTarget", httpBaseUrl: "http://192.168.1.20:3773/" } }]]),
+          presMap: new Map([["env-local", { environmentId: "env-local", entry: { target: { _tag: "PrimaryConnectionTarget", httpBaseUrl: "http://192.168.1.20:3773/" } } }]]),
+          projection: proj1,
+        },
+      },
+      {
+        name: "https loopback rejected (must be loopback HTTP)",
+        pageOrigin: "t3code://app",
+        bootstraps: [{ id: "primary", httpBaseUrl: "https://127.0.0.1:3773/", bootstrapToken: "ready" }],
+        viewArgs: {
+          prepMap: new Map([["env-local", { httpBaseUrl: "https://127.0.0.1:3773/", target: { _tag: "PrimaryConnectionTarget", httpBaseUrl: "https://127.0.0.1:3773/" } }]]),
+          presMap: new Map([["env-local", { environmentId: "env-local", entry: { target: { _tag: "PrimaryConnectionTarget", httpBaseUrl: "https://127.0.0.1:3773/" } } }]]),
+          projection: proj1,
+        },
+      },
+      {
+        name: "primary backend configured but not ready",
+        pageOrigin: "t3code://app",
+        bootstraps: [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/" }],
+        viewArgs: { projection: proj1 },
+      },
+      {
+        name: "bridge missing id=primary",
+        pageOrigin: "t3code://app",
+        bootstraps: [{ id: "wsl:Ubuntu", httpBaseUrl: "http://127.0.0.1:3773/" }],
+        viewArgs: { projection: proj1 },
+      },
+      {
+        name: "unknown scheme (t3code-dev://app)",
+        pageOrigin: "t3code-dev://app",
+        bootstraps: [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/", bootstrapToken: "ready" }],
+        viewArgs: { projection: proj1 },
+      },
+      {
+        name: "unknown scheme (t3code://evil)",
+        pageOrigin: "t3code://evil",
+        bootstraps: [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/", bootstrapToken: "ready" }],
+        viewArgs: { projection: proj1 },
+      },
+      {
+        name: "unknown scheme (file://)",
+        pageOrigin: "file://",
+        bootstraps: [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/", bootstrapToken: "ready" }],
+        viewArgs: { projection: proj1 },
+      },
+    ];
+    for (const neg of negativeCases) {
+      let tokenCalled = 0;
+      let fetchCalled = 0;
+      const negSession = createVmSession({
+        pageOrigin: neg.pageOrigin,
+        bootstraps: neg.bootstraps,
+        onGetToken: async () => {
+          tokenCalled += 1;
+          return bearerSecret;
+        },
+        fetchImpl: async () => {
+          fetchCalled += 1;
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+      });
+      negSession.renderView(makeView(neg.viewArgs));
+      await flushMicrotasks();
+      assert.equal(tokenCalled, 0, `${neg.name}: must not request bearer token`);
+      assert.equal(fetchCalled, 0, `${neg.name}: must not fetch`);
+      negSession.unmount();
+    }
+
+    // 4. Stale async token & stale key cancellation in real bundle VM
+    const pendingTokens = [];
+    const staleCalls = [];
+    const staleSession = createVmSession({
+      pageOrigin: "t3code://app",
+      bootstraps: [{ id: "primary", httpBaseUrl: "http://127.0.0.1:3773/", bootstrapToken: "ready" }],
+      onGetToken: () =>
+        new Promise((resolve) => {
+          pendingTokens.push(resolve);
+        }),
+      fetchImpl: async (url, init) => {
+        staleCalls.push({ url, init });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            providerTurnId: "turn-2",
+            source: "magpie",
+            speed: { rate: 81.4, sampleCount: 1, lowerBound: false },
+            ttft: { ms: 250, sampleCount: 1, scope: "request" },
+          }),
+        };
+      },
+    });
+    staleSession.renderView(makeView({ projection: proj1 }));
+    assert.equal(pendingTokens.length, 1);
+
+    // Switch to turn-2 while turn-1's token promise is still pending
+    const proj2 = withCache(makeCompletedTurnProjection({ outputTokens: 500, startedAt: utc(0), completedAt: utc(10_000) }));
+    proj2.thread.environmentId = "env-local";
+    proj2.attempts[0].providerTurnId = "turn-2";
+    proj2.nodes[0].providerTurnId = "turn-2";
+    proj2.providerTurns[0].id = "turn-2";
+    staleSession.renderView(makeView({ projection: proj2 }));
+    assert.equal(pendingTokens.length, 2);
+
+    // Resolve turn-1's stale token -> must NOT dispatch fetch for turn-1
+    pendingTokens[0](bearerSecret);
+    await flushMicrotasks();
+    assert.equal(staleCalls.length, 0);
+
+    // Resolve turn-2's token -> dispatches turn-2 fetch only
+    pendingTokens[1](bearerSecret);
+    await flushMicrotasks();
+    assert.equal(staleCalls.length, 1);
+    assert.match(staleCalls[0].url, /providerTurnId=turn-2/);
+    assert.equal(telemetryText(staleSession.getTelemetry()), "生成 81.4 tok/s · 首字 250ms · 缓存 83.0% · 27%");
+
+    // Start turn-3 then unmount before token resolves -> stale token never triggers fetch
+    const proj3 = structuredClone(proj2);
+    proj3.attempts[0].providerTurnId = "turn-3";
+    proj3.nodes[0].providerTurnId = "turn-3";
+    proj3.providerTurns[0].id = "turn-3";
+    staleSession.renderView(makeView({ projection: proj3 }));
+    assert.equal(pendingTokens.length, 3);
+    staleSession.unmount();
+    pendingTokens[2](bearerSecret);
+    await flushMicrotasks();
+    assert.equal(staleCalls.length, 1);
   });
 });

@@ -54,6 +54,26 @@ test("installation and restoration preserve unrelated entries and keep a verifie
   assert.equal(change(target, "install", profile).state, "installed");
 });
 
+test("known previous installs upgrade atomically from the verified backup and restore", async (t) => {
+  const { dir, target, profile, baseline } = await fixture(t);
+  const previous = profile.patched;
+  const newEntries = new Map([["view.js", Buffer.from("next view")], ["other.js", Buffer.from("new server")]]);
+  const next = writePatchedArchive(baseline, path.join(dir, "next.asar"), newEntries);
+  const nextProfile = {
+    original: profile.original, previous, patched: next.patchedArchiveHash,
+    entries: [...newEntries].map(([entry, content]) => [entry, () => ({ patchedSource: content.toString() })]),
+  };
+  const old = change(target, "install", profile);
+  assert.equal(inspect(target, nextProfile).state, "previous");
+  assert.equal(change(target, "install", nextProfile).state, "installed");
+  assert.equal(verifyArchiveDiff(baseline, readArchive(target),
+    new Map([...newEntries].map(([entry, content]) => [entry, sha256(content)]))), 0);
+  assert.equal(hash(old.backup), profile.original);
+  assert.equal(change(target, "restore", nextProfile).state, "original");
+  assert.equal(change(target, "install", profile).state, "installed");
+  assert.equal(change(target, "restore", nextProfile).state, "original");
+});
+
 test("unknown or updated targets and missing or corrupt backups are preserved", async (t) => {
   const { target, profile } = await fixture(t);
   const { backup } = change(target, "install", profile);

@@ -46,10 +46,10 @@ export function entryBytes(archive, entry) {
   return packedBytes(archive, findEntry(archive.header, entry));
 }
 
-function compareEntries(before, after, oldNode, newNode, changedPath, path = "") {
+function compareEntries(before, after, oldNode, newNode, changedPaths, path = "") {
   const { offset: oldOffset, files: oldFiles, ...oldMetadata } = oldNode;
   const { offset: newOffset, files: newFiles, ...newMetadata } = newNode;
-  if (path === changedPath) {
+  if (changedPaths.has(path)) {
     const { integrity: oldIntegrity, size: oldSize, ...oldOtherMetadata } = oldMetadata;
     const { integrity: newIntegrity, size: newSize, ...newOtherMetadata } = newMetadata;
     if (!isDeepStrictEqual(oldOtherMetadata, newOtherMetadata)) {
@@ -64,7 +64,7 @@ function compareEntries(before, after, oldNode, newNode, changedPath, path = "")
   if (oldFiles) {
     let count = 0;
     for (const name of Object.keys(oldFiles)) {
-      count += compareEntries(before, after, oldFiles[name], newFiles[name], changedPath,
+      count += compareEntries(before, after, oldFiles[name], newFiles[name], changedPaths,
         path ? `${path}/${name}` : name);
     }
     return count;
@@ -79,13 +79,15 @@ function compareEntries(before, after, oldNode, newNode, changedPath, path = "")
 }
 
 export function verifyArchiveDiff(before, after, changedPath, expectedHash) {
-  const target = findEntry(after.header, changedPath);
-  const payload = packedBytes(after, target);
-  if (sha256(payload) !== expectedHash ||
-      !isDeepStrictEqual(target.integrity, getFileIntegrityFromBuffer(payload))) {
-    throw new Error(`Changed ASAR entry failed integrity verification: ${changedPath}`);
+  const changedPaths = typeof changedPath === "string" ? new Map([[changedPath, expectedHash]]) : changedPath;
+  for (const [entry, hash] of changedPaths) {
+    const target = findEntry(after.header, entry);
+    const payload = packedBytes(after, target);
+    if (sha256(payload) !== hash || !isDeepStrictEqual(target.integrity, getFileIntegrityFromBuffer(payload))) {
+      throw new Error(`Changed ASAR entry failed integrity verification: ${entry}`);
+    }
   }
-  return compareEntries(before, after, before.header, after.header, changedPath);
+  return compareEntries(before, after, before.header, after.header, changedPaths);
 }
 
 function shiftOffsets(node, oldOffset, delta) {
@@ -108,14 +110,18 @@ export function withTempFile(target, action) {
 }
 
 export function writePatchedArchive(before, destination, changedPath, replacement) {
+  const replacements = typeof changedPath === "string" ? new Map([[changedPath, replacement]]) : changedPath;
   const header = structuredClone(before.header);
-  const node = findEntry(header, changedPath);
-  const oldOffset = Number(node.offset);
-  const oldSize = packedBytes(before, node).length;
-  const start = before.dataStart + oldOffset;
-  shiftOffsets(header, oldOffset, replacement.length - oldSize);
-  node.size = replacement.length;
-  node.integrity = getFileIntegrityFromBuffer(replacement);
+  const changes = [...replacements].map(([entry, payload]) => {
+    const previous = findEntry(before.header, entry);
+    const node = findEntry(header, entry);
+    return { entry, payload, node, offset: Number(previous.offset), size: packedBytes(before, previous).length };
+  }).sort((a, b) => a.offset - b.offset);
+  for (const { node, size, payload } of changes) {
+    shiftOffsets(header, Number(node.offset), payload.length - size);
+    node.size = payload.length;
+    node.integrity = getFileIntegrityFromBuffer(payload);
+  }
   const headerPickle = Pickle.createEmpty();
   headerPickle.writeString(JSON.stringify(header));
   const nextHeader = headerPickle.toBuffer();
@@ -125,16 +131,22 @@ export function writePatchedArchive(before, destination, changedPath, replacemen
   return withTempFile(destination, (temp) => {
     const descriptor = fs.openSync(temp, "wx");
     try {
-      for (const bytes of [lengthPickle.toBuffer(), nextHeader, before.bytes.subarray(before.dataStart, start),
-        replacement, before.bytes.subarray(start + oldSize)]) {
-        fs.writeFileSync(descriptor, bytes);
+      fs.writeFileSync(descriptor, lengthPickle.toBuffer());
+      fs.writeFileSync(descriptor, nextHeader);
+      let cursor = before.dataStart;
+      for (const { offset, size, payload } of changes) {
+        const start = before.dataStart + offset;
+        fs.writeFileSync(descriptor, before.bytes.subarray(cursor, start));
+        fs.writeFileSync(descriptor, payload);
+        cursor = start + size;
       }
+      fs.writeFileSync(descriptor, before.bytes.subarray(cursor));
       fs.fsyncSync(descriptor);
     } finally {
       fs.closeSync(descriptor);
     }
     const patched = readArchive(temp);
-    const count = verifyArchiveDiff(before, patched, changedPath, sha256(replacement));
+    const count = verifyArchiveDiff(before, patched, new Map(changes.map(({ entry, payload }) => [entry, sha256(payload)])));
     fs.renameSync(temp, destination);
     return { patchedArchiveHash: sha256(patched.bytes), unchangedPackedEntries: count };
   });
