@@ -1,6 +1,6 @@
 {
   "name": "composer-metrics-bar",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Last-turn speed, input cache hit rate and context use in the T3 Code composer.",
